@@ -14,8 +14,9 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -30,7 +31,7 @@ jobs:
         run: |
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)"
           if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $ANDROID_HOME/cmdline-tools"
+            echo "Could not locate sdkmanager under $ANDROID_HOME/cmdline-tools"
             exit 1
           fi
           echo "sdkmanager=$SDKMANAGER" >> "$GITHUB_OUTPUT"
@@ -45,12 +46,99 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
+      - name: Prepare Android project from existing root-level files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Preserve repository files. These commands only prepare the runner workspace.
+          mkdir -p app/src/main/java/com/unirc/gimbalbridge
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
+
+          # Use the user's existing root-level source files.
+          cp MainActivity.kt app/src/main/java/com/unirc/gimbalbridge/MainActivity.kt
+          cp GimbalAccessibilityService.kt app/src/main/java/com/unirc/gimbalbridge/GimbalAccessibilityService.kt
+          cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          cp strings.xml app/src/main/res/values/strings.xml
+          cp accessibility_service_config.xml app/src/main/res/xml/accessibility_service_config.xml
+
+          # Generate build configuration only in the temporary GitHub runner workspace.
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "UniRC-Gimbal-Bridge"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.unirc.gimbalbridge"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.unirc.gimbalbridge"
+                  minSdk = 26
+                  targetSdk = 32
+                  versionCode = 2
+                  versionName = "0.2.1"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          echo "Prepared source files:"
+          find app/src/main -type f -print | sort
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
       - name: Build debug APK
         run: gradle --no-daemon clean assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: UniRC-Gimbal-Bridge-v0.2.2-debug
+          name: UniRC-Gimbal-Bridge-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
