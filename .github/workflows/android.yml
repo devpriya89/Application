@@ -1,0 +1,53 @@
+
+name: Build UniRC Gimbal Bridge APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Arrange project files
+        run: |
+          mkdir -p app/src/main/java/com/unirc/gimbalbridge
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
+
+          cp "build.gradle (1).kts" app/build.gradle.kts
+          cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          cp MainActivity.kt app/src/main/java/com/unirc/gimbalbridge/
+          cp GimbalAccessibilityService.kt app/src/main/java/com/unirc/gimbalbridge/
+          cp accessibility_service_config.xml app/src/main/res/xml/
+          cp strings.xml app/src/main/res/values/
+
+      - name: Build APK
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniRC-Gimbal-Bridge
+          path: app/build/outputs/apk/debug/app-debug.apk
+
