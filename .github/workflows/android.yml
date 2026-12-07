@@ -286,7 +286,7 @@ jobs:
                   val builder = StringBuilder()
                   for (i in values.indices) {
                       builder.append(String.format(Locale.US, "CH%02d  %4d us", i + 1, values[i]))
-                      if (i != values.lastIndex) builder.append('\\n')
+                      if (i != values.lastIndex) builder.append(10.toChar())
                   }
                   return builder.toString()
               }
