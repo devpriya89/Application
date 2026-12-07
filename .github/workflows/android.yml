@@ -46,24 +46,304 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Prepare Android project from existing root-level files
+      - name: Prepare diagnostic Android project without changing repository files
         shell: bash
         run: |
           set -euo pipefail
 
-          # Preserve repository files. These commands only prepare the runner workspace.
           mkdir -p app/src/main/java/com/unirc/gimbalbridge
           mkdir -p app/src/main/res/values
           mkdir -p app/src/main/res/xml
 
-          # Use the user's existing root-level source files.
-          cp MainActivity.kt app/src/main/java/com/unirc/gimbalbridge/MainActivity.kt
+          # Copy the user's existing root-level resources into the temporary build layout.
           cp GimbalAccessibilityService.kt app/src/main/java/com/unirc/gimbalbridge/GimbalAccessibilityService.kt
           cp AndroidManifest.xml app/src/main/AndroidManifest.xml
           cp strings.xml app/src/main/res/values/strings.xml
           cp accessibility_service_config.xml app/src/main/res/xml/accessibility_service_config.xml
 
-          # Generate build configuration only in the temporary GitHub runner workspace.
+          # This diagnostic activity replaces the old RC-only screen in the runner build.
+          # The repository's root MainActivity.kt remains untouched.
+          cat > app/src/main/java/com/unirc/gimbalbridge/MainActivity.kt <<'KOTLIN'
+          package com.unirc.gimbalbridge
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.ViewGroup
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetSocketAddress
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.util.Locale
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          class MainActivity : Activity() {
+              private val handler = Handler(Looper.getMainLooper())
+              private val running = AtomicBoolean(false)
+              @Volatile private var socketRef: DatagramSocket? = null
+              private var receiverThread: Thread? = null
+
+              private lateinit var statusView: TextView
+              private lateinit var statsView: TextView
+              private lateinit var idsView: TextView
+              private lateinit var channelsView: TextView
+
+              @Volatile private var udpPackets = 0L
+              @Volatile private var udpBytes = 0L
+              @Volatile private var mavFrames = 0L
+              @Volatile private var rcFrames = 0L
+              @Volatile private var lastPacketMs = 0L
+              private val lastIds = LinkedHashMap<Int, Long>()
+              private val channels = IntArray(18)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  buildUi()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  startReceiver()
+              }
+
+              override fun onPause() {
+                  stopReceiver()
+                  super.onPause()
+              }
+
+              override fun onDestroy() {
+                  stopReceiver()
+                  super.onDestroy()
+              }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(20, 16, 20, 16)
+                      setBackgroundColor(0xFF101820.toInt())
+                  }
+                  fun addText(text: String, size: Float, color: Int): TextView {
+                      val view = TextView(this).apply {
+                          this.text = text
+                          textSize = size
+                          setTextColor(color)
+                          setPadding(0, 5, 0, 5)
+                      }
+                      root.addView(view, LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      ))
+                      return view
+                  }
+
+                  addText("UNIRC MAVLINK DIAGNOSTIC  v0.3.0", 21f, 0xFFFFFFFF.toInt())
+                  statusView = addText("Starting UDP receiver...", 17f, 0xFFFFC857.toInt())
+                  statsView = addText("", 14f, 0xFFB8C7D9.toInt())
+                  addText("MAVLINK MESSAGE IDs (ID : count)", 16f, 0xFFFFFFFF.toInt())
+                  idsView = addText("No MAVLink frames detected yet", 14f, 0xFF7CFCB2.toInt())
+
+                  addText("RC CHANNELS (microseconds)", 16f, 0xFFFFFFFF.toInt())
+                  channelsView = TextView(this).apply {
+                      text = formatChannels(channels)
+                      textSize = 16f
+                      typeface = android.graphics.Typeface.MONOSPACE
+                      setTextColor(0xFF7CFCB2.toInt())
+                  }
+                  val scroll = ScrollView(this)
+                  scroll.addView(channelsView)
+                  root.addView(scroll, LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                  ))
+                  addText(
+                      "DIAGNOSTIC ONLY — receives UDP and displays MAVLink. No gimbal commands are sent.",
+                      13f, 0xFFFFC857.toInt()
+                  )
+                  setContentView(root)
+                  refreshUi()
+              }
+
+              private fun startReceiver() {
+                  if (!running.compareAndSet(false, true)) return
+                  receiverThread = Thread({
+                      var sock: DatagramSocket? = null
+                      try {
+                          sock = DatagramSocket(null)
+                          sock.reuseAddress = true
+                          sock.bind(InetSocketAddress("0.0.0.0", UDP_PORT))
+                          sock.soTimeout = 1000
+                          socketRef = sock
+                          postStatus("UDP socket bound on 0.0.0.0:$UDP_PORT")
+                          val buffer = ByteArray(8192)
+
+                          while (running.get()) {
+                              try {
+                                  val packet = DatagramPacket(buffer, buffer.size)
+                                  sock.receive(packet)
+                                  val bytes = packet.data.copyOfRange(
+                                      packet.offset, packet.offset + packet.length
+                                  )
+                                  synchronized(this) {
+                                      udpPackets++
+                                      udpBytes += packet.length
+                                      lastPacketMs = System.currentTimeMillis()
+                                  }
+                                  val frames = scanMavlink(bytes)
+                                  synchronized(this) {
+                                      for (frame in frames) {
+                                          mavFrames++
+                                          lastIds[frame.messageId] =
+                                              (lastIds[frame.messageId] ?: 0L) + 1L
+                                          if (frame.messageId == RC_CHANNELS_ID) {
+                                              val parsed = parseRc(frame.payload)
+                                              if (parsed != null) {
+                                                  for (i in parsed.indices) channels[i] = parsed[i]
+                                                  rcFrames++
+                                              }
+                                          }
+                                      }
+                                  }
+                                  refreshUi()
+                              } catch (_: java.net.SocketTimeoutException) {
+                                  refreshUi()
+                              }
+                          }
+                      } catch (e: Exception) {
+                          if (running.get()) postStatus("UDP SOCKET ERROR: ${e.message}")
+                      } finally {
+                          socketRef = null
+                          sock?.close()
+                          running.set(false)
+                      }
+                  }, "MavlinkUdpDiagnostic")
+                  receiverThread?.isDaemon = true
+                  receiverThread?.start()
+              }
+
+              private fun stopReceiver() {
+                  running.set(false)
+                  socketRef?.close()
+                  socketRef = null
+                  receiverThread?.interrupt()
+                  receiverThread = null
+              }
+
+              private fun postStatus(message: String) {
+                  handler.post {
+                      if (::statusView.isInitialized) statusView.text = message
+                  }
+              }
+
+              private fun refreshUi() {
+                  val packetCount: Long
+                  val byteCount: Long
+                  val frameCount: Long
+                  val rcCount: Long
+                  val age: Long
+                  val idSnapshot: List<Pair<Int, Long>>
+                  val channelSnapshot: IntArray
+                  synchronized(this) {
+                      packetCount = udpPackets
+                      byteCount = udpBytes
+                      frameCount = mavFrames
+                      rcCount = rcFrames
+                      age = if (lastPacketMs == 0L) -1L else
+                          (System.currentTimeMillis() - lastPacketMs) / 1000L
+                      idSnapshot = lastIds.entries.map { Pair(it.key, it.value) }
+                          .sortedBy { it.first }
+                      channelSnapshot = channels.copyOf()
+                  }
+                  handler.post {
+                      if (!::statsView.isInitialized) return@post
+                      statusView.text = when {
+                          packetCount == 0L -> "BOUND — no UDP datagrams received yet"
+                          frameCount == 0L -> "UDP DATA RECEIVED — no MAVLink frames recognized"
+                          rcCount == 0L -> "MAVLINK RECEIVED — no RC_CHANNELS (message 65) yet"
+                          else -> "RECEIVING MAVLINK RC_CHANNELS"
+                      }
+                      statsView.text = String.format(
+                          Locale.US,
+                          "Listen: UDP/%d\\nUDP datagrams: %d\\nUDP bytes: %d\\nMAVLink frames: %d\\nRC_CHANNELS frames: %d\\nLast UDP packet: %s",
+                          UDP_PORT, packetCount, byteCount, frameCount, rcCount,
+                          if (age < 0) "never" else "$age sec ago"
+                      )
+                      idsView.text = if (idSnapshot.isEmpty()) {
+                          "No MAVLink frames detected"
+                      } else {
+                          idSnapshot.joinToString(separator = "\\n") {
+                              "ID ${it.first}: ${it.second}"
+                          }
+                      }
+                      channelsView.text = formatChannels(channelSnapshot)
+                  }
+              }
+
+              private fun formatChannels(values: IntArray): String {
+                  val builder = StringBuilder()
+                  for (i in values.indices) {
+                      builder.append(String.format(Locale.US, "CH%02d  %4d us", i + 1, values[i]))
+                      if (i != values.lastIndex) builder.append('\\n')
+                  }
+                  return builder.toString()
+              }
+
+              private data class Frame(val messageId: Int, val payload: ByteArray)
+
+              private fun scanMavlink(data: ByteArray): List<Frame> {
+                  val result = ArrayList<Frame>()
+                  var i = 0
+                  while (i < data.size) {
+                      val magic = data[i].toInt() and 0xFF
+                      if (magic == MAV1) {
+                          if (i + 8 > data.size) break
+                          val len = data[i + 1].toInt() and 0xFF
+                          val total = 6 + len + 2
+                          if (i + total > data.size) break
+                          val id = data[i + 5].toInt() and 0xFF
+                          result.add(Frame(id, data.copyOfRange(i + 6, i + 6 + len)))
+                          i += total
+                      } else if (magic == MAV2) {
+                          if (i + 12 > data.size) break
+                          val len = data[i + 1].toInt() and 0xFF
+                          val incompat = data[i + 2].toInt() and 0xFF
+                          val id = (data[i + 7].toInt() and 0xFF) or
+                              ((data[i + 8].toInt() and 0xFF) shl 8) or
+                              ((data[i + 9].toInt() and 0xFF) shl 16)
+                          val signatureLen = if ((incompat and 1) != 0) 13 else 0
+                          val total = 10 + len + 2 + signatureLen
+                          if (i + total > data.size) break
+                          result.add(Frame(id, data.copyOfRange(i + 10, i + 10 + len)))
+                          i += total
+                      } else {
+                          i++
+                      }
+                  }
+                  return result
+              }
+
+              private fun parseRc(payload: ByteArray): IntArray? {
+                  if (payload.size < 42) return null
+                  val result = IntArray(18)
+                  val count = minOf(18, (payload.size - 5) / 2)
+                  val bb = ByteBuffer.wrap(payload, 5, count * 2)
+                      .order(ByteOrder.LITTLE_ENDIAN)
+                  for (i in 0 until count) result[i] = bb.short.toInt() and 0xFFFF
+                  return result
+              }
+
+              companion object {
+                  private const val UDP_PORT = 14552
+                  private const val MAV1 = 0xFE
+                  private const val MAV2 = 0xFD
+                  private const val RC_CHANNELS_ID = 65
+              }
+          }
+          KOTLIN
+
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
               repositories {
@@ -95,27 +375,21 @@ jobs:
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
           }
-
           android {
               namespace = "com.unirc.gimbalbridge"
               compileSdk = 35
-
               defaultConfig {
                   applicationId = "com.unirc.gimbalbridge"
                   minSdk = 26
                   targetSdk = 32
-                  versionCode = 2
-                  versionName = "0.2.1"
+                  versionCode = 3
+                  versionName = "0.3.0"
               }
-
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
-
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
+              kotlinOptions { jvmTarget = "17" }
           }
           EOF
 
@@ -125,7 +399,12 @@ jobs:
           kotlin.code.style=official
           EOF
 
-          echo "Prepared source files:"
+          # Ensure the manifest has Internet permission without editing the repository copy.
+          if ! grep -q 'android.permission.INTERNET' app/src/main/AndroidManifest.xml; then
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET" />\n    <application#' app/src/main/AndroidManifest.xml
+          fi
+
+          echo "Temporary build source tree:"
           find app/src/main -type f -print | sort
 
       - name: Set up Gradle 8.9
@@ -139,6 +418,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: UniRC-Gimbal-Bridge-debug
+          name: UniRC-MAVLink-Diagnostic-v0.3.0
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
