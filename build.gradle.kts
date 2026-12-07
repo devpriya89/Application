@@ -1,3 +1,4 @@
+// APP MODULE build file. Do not put plugin versions in this file.
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
