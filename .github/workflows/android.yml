@@ -16,32 +16,32 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Download repository
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install Java 17
+      # 2. Java 17
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. Install Gradle 8.9
+      # 3. Gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      # 4. Install Android SDK using updated command-line tools
+      # 4. Android SDK
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
           cmdline-tools-version: 15859902
           packages: 'platforms;android-35 build-tools;35.0.0'
 
-      # 5. Prepare Android project folders
-      - name: Arrange project files
+      # 5. Create correct project configuration
+      - name: Configure Gradle project
         shell: bash
         run: |
           set -e
@@ -50,27 +50,96 @@ jobs:
           mkdir -p app/src/main/res/xml
           mkdir -p app/src/main/res/values
 
-          cp "build.gradle (1).kts" app/build.gradle.kts
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "UniRC-Gimbal-Bridge"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.unirc.gimbalbridge"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.unirc.gimbalbridge"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "0.1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          echo "Gradle configuration generated successfully."
+
+      # 6. Place Android source files
+      - name: Arrange Android source files
+        shell: bash
+        run: |
+          set -e
+
+          cp MainActivity.kt \
+            app/src/main/java/com/unirc/gimbalbridge/
+
+          cp GimbalAccessibilityService.kt \
+            app/src/main/java/com/unirc/gimbalbridge/
 
           cp AndroidManifest.xml \
             app/src/main/AndroidManifest.xml
 
-          cp MainActivity.kt \
-            app/src/main/java/com/unirc/gimbalbridge/MainActivity.kt
-
-          cp GimbalAccessibilityService.kt \
-            app/src/main/java/com/unirc/gimbalbridge/GimbalAccessibilityService.kt
-
           cp accessibility_service_config.xml \
-            app/src/main/res/xml/accessibility_service_config.xml
+            app/src/main/res/xml/
 
           cp strings.xml \
-            app/src/main/res/values/strings.xml
+            app/src/main/res/values/
 
-          echo "Android project structure prepared."
+          echo "Source files copied successfully."
 
-      # 6. Verify project files
-      - name: Verify project structure
+      # 7. Verify files
+      - name: Verify project
         run: |
           test -f settings.gradle.kts
           test -f build.gradle.kts
@@ -79,13 +148,13 @@ jobs:
           test -f app/src/main/java/com/unirc/gimbalbridge/MainActivity.kt
           test -f app/src/main/java/com/unirc/gimbalbridge/GimbalAccessibilityService.kt
 
-          echo "All required files found."
+          echo "All project files verified."
 
-      # 7. Build debug APK
-      - name: Build APK
+      # 8. Build APK
+      - name: Build Android APK
         run: gradle --no-daemon clean assembleDebug
 
-      # 8. Upload generated APK
+      # 9. Upload APK
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
@@ -94,11 +163,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 9. Build summary
+      # 10. Build summary
       - name: Build summary
         if: success()
         run: |
           echo "## UniRC Gimbal Bridge" >> $GITHUB_STEP_SUMMARY
-          echo "APK successfully generated." >> $GITHUB_STEP_SUMMARY
+          echo "APK build successful." >> $GITHUB_STEP_SUMMARY
           echo "Version: 0.1.0" >> $GITHUB_STEP_SUMMARY
-          echo "Build type: Debug" >> $GITHUB_STEP_SUMMARY
