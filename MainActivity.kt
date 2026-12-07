@@ -8,7 +8,6 @@ import android.hardware.input.InputManager
 import android.os.Bundle
 import android.provider.Settings
 import android.view.InputDevice
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.Button
 import android.widget.LinearLayout
@@ -19,10 +18,10 @@ import kotlin.math.abs
 
 class MainActivity : Activity(), InputManager.InputDeviceListener {
 
-    private lateinit var status: TextView
-    private lateinit var deviceInfo: TextView
-    private lateinit var values: TextView
     private lateinit var inputManager: InputManager
+    private lateinit var deviceInfo: TextView
+    private lateinit var status: TextView
+    private lateinit var values: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,195 +33,115 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(28, 22, 28, 22)
+            setPadding(28, 24, 28, 24)
             setBackgroundColor(0xFF101820.toInt())
         }
 
-        fun heading(text: String, size: Float): TextView {
+        fun makeText(text: String, size: Float): TextView {
             return TextView(this).apply {
                 this.text = text
                 textSize = size
                 setTextColor(0xFFFFFFFF.toInt())
-                setPadding(0, 8, 0, 8)
+                setPadding(0, 12, 0, 12)
             }
         }
 
-        status = heading("UNI RC GIMBAL BRIDGE", 24f)
-
-        deviceInfo = heading(
-            "Waiting for joystick input...",
-            16f
-        )
-
-        values = heading(
-            "X: 0.000     Y: 0.000\n" +
-            "Z: 0.000     RZ: 0.000\n" +
-            "RX: 0.000    RY: 0.000",
-            24f
-        )
+        status = makeText("UNIRC GIMBAL BRIDGE", 24f)
+        deviceInfo = makeText("Searching for input devices...", 16f)
+        values = makeText("X: 0.000\nY: 0.000", 26f)
 
         layout.addView(status)
         layout.addView(deviceInfo)
         layout.addView(values)
 
-        val scanButton = Button(this).apply {
-            text = "Refresh Input Devices"
-            setOnClickListener {
-                refreshDevices()
-            }
-        }
+        layout.addView(Button(this).apply {
+            text = "Refresh devices"
+            setOnClickListener { refreshDevices() }
+        })
 
-        layout.addView(scanButton)
-
-        val accessibilityButton = Button(this).apply {
-            text = "Open Accessibility Settings"
+        layout.addView(Button(this).apply {
+            text = "Accessibility settings"
             setOnClickListener {
                 startActivity(
                     Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                 )
             }
-        }
+        })
 
-        layout.addView(accessibilityButton)
+        layout.addView(makeText(
+            "Keep this app open and move the physical UniRC joystick. " +
+            "This version only detects input; it does not yet control the C13.",
+            16f
+        ))
 
-        val instructions = heading(
-            "HARDWARE INPUT TEST\n\n" +
-            "1. Keep this application open.\n" +
-            "2. Move the UniRC physical joystick.\n" +
-            "3. Observe the X and Y values.\n\n" +
-            "X = Horizontal movement\n" +
-            "Y = Vertical movement\n\n" +
-            "This diagnostic version does not transmit " +
-            "gimbal commands.",
-            15f
-        )
-
-        layout.addView(instructions)
-
-        val scrollView = ScrollView(this)
-        scrollView.addView(layout)
-
-        setContentView(scrollView)
+        setContentView(ScrollView(this).apply {
+            addView(layout)
+        })
 
         refreshDevices()
     }
 
-    override fun onGenericMotionEvent(
-        event: MotionEvent
-    ): Boolean {
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
 
-        val joystickSource =
-            event.isFromSource(InputDevice.SOURCE_JOYSTICK)
-
-        val gamepadSource =
+        val joystick =
+            event.isFromSource(InputDevice.SOURCE_JOYSTICK) ||
             event.isFromSource(InputDevice.SOURCE_GAMEPAD)
 
-        if (
-            event.action == MotionEvent.ACTION_MOVE &&
-            (joystickSource || gamepadSource)
-        ) {
-
-            val device = event.device
+        if (joystick && event.action == MotionEvent.ACTION_MOVE) {
 
             val x = readAxis(event, MotionEvent.AXIS_X)
             val y = readAxis(event, MotionEvent.AXIS_Y)
             val z = readAxis(event, MotionEvent.AXIS_Z)
             val rz = readAxis(event, MotionEvent.AXIS_RZ)
-            val rx = readAxis(event, MotionEvent.AXIS_RX)
-            val ry = readAxis(event, MotionEvent.AXIS_RY)
 
-            runOnUiThread {
+            deviceInfo.text =
+                "Device: ${event.device?.name ?: "Unknown"}"
 
-                deviceInfo.text =
-                    "Device: ${device?.name ?: "Unknown"}\n" +
-                    "Device ID: ${event.deviceId}"
+            values.text = String.format(
+                Locale.US,
+                "X: %+.3f\nY: %+.3f\nZ: %+.3f\nRZ: %+.3f",
+                x, y, z, rz
+            )
 
-                values.text = String.format(
-                    Locale.US,
-                    "X: %+.3f     Y: %+.3f\n" +
-                    "Z: %+.3f     RZ: %+.3f\n" +
-                    "RX: %+.3f    RY: %+.3f",
-                    x, y, z, rz, rx, ry
-                )
-
-                status.text = "JOYSTICK INPUT DETECTED"
-            }
-
+            status.text = "JOYSTICK INPUT DETECTED"
             return true
         }
 
         return super.onGenericMotionEvent(event)
     }
 
-    override fun onKeyDown(
-        keyCode: Int,
-        event: KeyEvent
-    ): Boolean {
-
-        if (KeyEvent.isGamepadButton(keyCode)) {
-
-            deviceInfo.text =
-                "Button input: ${event.device?.name ?: "Unknown"}"
-
-            status.text = "BUTTON INPUT DETECTED"
-
-            return true
-        }
-
-        return super.onKeyDown(keyCode, event)
-    }
-
-    private fun readAxis(
-        event: MotionEvent,
-        axis: Int
-    ): Float {
-
+    private fun readAxis(event: MotionEvent, axis: Int): Float {
         val raw = event.getAxisValue(axis)
+        val range = event.device?.getMotionRange(axis, event.source)
 
-        val range =
-            event.device?.getMotionRange(axis, event.source)
-
-        if (range == null) {
-            return raw
-        }
-
-        return if (abs(raw) > range.flat) {
-            raw
-        } else {
+        return if (range != null && abs(raw) <= range.flat) {
             0f
+        } else {
+            raw
         }
     }
 
     private fun refreshDevices() {
 
-        val deviceIds = inputManager.inputDeviceIds
+        val ids: IntArray = inputManager.inputDeviceIds
+        val lines = ArrayList<String>()
 
-        val deviceLines = mutableListOf<String>()
-
-        for (id in deviceIds) {
-
-            val device = inputManager.getInputDevice(id)
+        for (id: Int in ids) {
+            val device: InputDevice? =
+                inputManager.getInputDevice(id)
 
             if (device != null) {
-
-                val joystick =
-                    (device.sources and InputDevice.SOURCE_JOYSTICK) != 0
-
-                val gamepad =
-                    (device.sources and InputDevice.SOURCE_GAMEPAD) != 0
-
-                deviceLines.add(
+                lines.add(
                     "${device.name} | ID: $id | " +
-                    "Joystick: $joystick | Gamepad: $gamepad"
+                    "Sources: ${device.sources}"
                 )
             }
         }
 
-        deviceInfo.text = if (deviceLines.isEmpty()) {
+        deviceInfo.text = if (lines.size == 0) {
             "No external input devices detected."
         } else {
-            "ANDROID INPUT DEVICES:\n" +
-            deviceLines.joinToString("\n")
+            lines.joinToString(separator = "\n")
         }
     }
 
