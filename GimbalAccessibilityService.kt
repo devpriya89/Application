@@ -5,23 +5,26 @@ import android.graphics.Path
 import android.view.accessibility.AccessibilityEvent
 
 /**
- * Gesture-injection foundation for a later calibrated Skydroid joystick bridge.
- * This service does not yet send gestures: target coordinates and safe touch/release
- * behavior must be calibrated on the actual UniRC display first.
+ * Gesture-injection foundation only.
+ * No automatic gestures are sent in this diagnostic release.
  */
 class GimbalAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Intentionally no content collection.
+        // Intentionally does not inspect screen contents.
     }
 
     override fun onInterrupt() {
-        // No ongoing gesture to interrupt in this diagnostic build.
+        // No active gesture in this diagnostic release.
     }
 
     fun dispatchCalibratedTap(x: Float, y: Float) {
         val path = Path().apply { moveTo(x, y) }
         val gesture = android.accessibilityservice.GestureDescription.Builder()
-            .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 80))
+            .addStroke(
+                android.accessibilityservice.GestureDescription.StrokeDescription(
+                    path, 0, 80
+                )
+            )
             .build()
         dispatchGesture(gesture, null, null)
     }

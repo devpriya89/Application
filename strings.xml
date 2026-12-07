@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">UniRC Gimbal Bridge</string>
-    <string name="accessibility_description">Allows the bridge to send calibrated touchscreen gestures to the Skydroid app after the user enables the service.</string>
+    <string name="accessibility_description">Gesture service foundation for future calibrated gimbal touchscreen control.</string>
 </resources>

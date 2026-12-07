@@ -4,7 +4,6 @@ import android.app.Activity
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -18,27 +17,28 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * UniRC Gimbal Bridge v0.2.0
+ * UniRC Gimbal Bridge v0.2.1
  *
- * Receives MAVLink UDP forwarding from QGroundControl on UDP/14552.
- * Decodes MAVLink RC_CHANNELS (message ID 65) for display only.
- *
- * This diagnostic build does NOT send commands and does NOT move the gimbal.
+ * Read-only MAVLink UDP receiver for QGroundControl forwarding.
+ * Decodes RC_CHANNELS (message ID 65) from MAVLink 1 and MAVLink 2.
  */
 class MainActivity : Activity() {
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val handler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
+    @Volatile private var receiverSocket: DatagramSocket? = null
     private var receiverThread: Thread? = null
-    private var statusView: TextView? = null
-    private var packetView: TextView? = null
-    private var channelsView: TextView? = null
-    private var lastPacketAt = 0L
-    private var packetCount = 0L
-    private val channels = IntArray(18) { 0 }
+
+    private lateinit var statusView: TextView
+    private lateinit var infoView: TextView
+    private lateinit var channelsView: TextView
+
+    @Volatile private var packetCount = 0L
+    @Volatile private var lastPacketTime = 0L
+    private val channelValues = IntArray(18)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildUi()
+        createScreen()
     }
 
     override fun onResume() {
@@ -56,204 +56,251 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun buildUi() {
+    private fun createScreen() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 24, 24, 24)
+            setPadding(24, 20, 24, 20)
             setBackgroundColor(0xFF101820.toInt())
         }
 
         val title = TextView(this).apply {
-            text = "UNIRC GIMBAL BRIDGE  v0.2.0"
+            text = "UNIRC GIMBAL BRIDGE  v0.2.1"
             textSize = 22f
             setTextColor(0xFFFFFFFF.toInt())
         }
-        root.addView(title, matchWrap())
+        root.addView(title, fullWidthWrap())
 
         statusView = TextView(this).apply {
-            text = "Starting UDP receiver..."
+            text = "Starting receiver..."
             textSize = 17f
             setTextColor(0xFFFFC857.toInt())
-            setPadding(0, 18, 0, 8)
+            setPadding(0, 16, 0, 6)
         }
-        root.addView(statusView, matchWrap())
+        root.addView(statusView, fullWidthWrap())
 
-        packetView = TextView(this).apply {
-            text = "UDP port: 14552\\nMAVLink RC_CHANNELS packets: 0"
+        infoView = TextView(this).apply {
+            text = "UDP listen port: $UDP_PORT\nRC_CHANNELS packets: 0"
             textSize = 14f
             setTextColor(0xFFB8C7D9.toInt())
-            setPadding(0, 4, 0, 18)
+            setPadding(0, 4, 0, 14)
         }
-        root.addView(packetView, matchWrap())
+        root.addView(infoView, fullWidthWrap())
 
         val heading = TextView(this).apply {
             text = "LIVE RC CHANNELS"
             textSize = 18f
             setTextColor(0xFFFFFFFF.toInt())
-            setPadding(0, 8, 0, 12)
+            setPadding(0, 4, 0, 10)
         }
-        root.addView(heading, matchWrap())
+        root.addView(heading, fullWidthWrap())
 
         channelsView = TextView(this).apply {
-            text = channelText()
+            text = formatChannels(channelValues)
             textSize = 18f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(0xFF7CFCB2.toInt())
-            setLineSpacing(8f, 1f)
+            setLineSpacing(6f, 1f)
         }
+
         val scroll = ScrollView(this)
         scroll.addView(channelsView)
-        root.addView(scroll, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
 
-        val note = TextView(this).apply {
-            text = "READ-ONLY DIAGNOSTIC BUILD\\nThis app only reads RC channel telemetry. It does not control the C13 gimbal yet."
+        val footer = TextView(this).apply {
+            text = "READ-ONLY DIAGNOSTIC\nThis version receives channel telemetry only. It does not control the C13 gimbal."
             textSize = 13f
             setTextColor(0xFFFFC857.toInt())
-            setPadding(0, 18, 0, 0)
+            setPadding(0, 14, 0, 0)
         }
-        root.addView(note, matchWrap())
+        root.addView(footer, fullWidthWrap())
         setContentView(root)
     }
 
-    private fun matchWrap(): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(
+    private fun fullWidthWrap(): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
+    }
 
     private fun startReceiver() {
         if (!running.compareAndSet(false, true)) return
+
         receiverThread = Thread({
             var socket: DatagramSocket? = null
             try {
-                socket = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress("0.0.0.0", UDP_PORT))
-                    soTimeout = 1000
-                }
-                postStatus("Listening for QGroundControl MAVLink on UDP/$UDP_PORT")
+                socket = DatagramSocket(null)
+                socket.reuseAddress = true
+                socket.bind(InetSocketAddress("0.0.0.0", UDP_PORT))
+                socket.soTimeout = 1000
+                receiverSocket = socket
+                postStatus("Listening on UDP/$UDP_PORT")
+
                 val buffer = ByteArray(4096)
                 while (running.get()) {
                     try {
                         val packet = DatagramPacket(buffer, buffer.size)
                         socket.receive(packet)
-                        val length = packet.length
-                        if (length > 0) {
-                            val bytes = packet.data.copyOfRange(packet.offset, packet.offset + length)
-                            val decoded = decodeRcChannels(bytes)
-                            if (decoded != null) {
-                                synchronized(channels) {
-                                    for (i in decoded.indices) channels[i] = decoded[i]
+                        val bytes = packet.data.copyOfRange(
+                            packet.offset,
+                            packet.offset + packet.length
+                        )
+                        val decoded = decodeRcChannels(bytes)
+                        if (decoded != null) {
+                            synchronized(channelValues) {
+                                for (index in decoded.indices) {
+                                    channelValues[index] = decoded[index]
                                 }
-                                packetCount++
-                                lastPacketAt = System.currentTimeMillis()
-                                postUiUpdate()
                             }
+                            packetCount += 1
+                            lastPacketTime = System.currentTimeMillis()
+                            postChannelUpdate()
                         }
                     } catch (_: java.net.SocketTimeoutException) {
-                        val age = if (lastPacketAt == 0L) Long.MAX_VALUE
-                                   else System.currentTimeMillis() - lastPacketAt
-                        if (age > 3000L) postStatus("Waiting for RC_CHANNELS on UDP/$UDP_PORT")
+                        val age = if (lastPacketTime == 0L) Long.MAX_VALUE
+                        else System.currentTimeMillis() - lastPacketTime
+                        if (age > 3000L) {
+                            postStatus("Waiting for RC_CHANNELS on UDP/$UDP_PORT")
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                postStatus("UDP receiver error: ${e.message ?: e.javaClass.simpleName}")
+            } catch (error: Exception) {
+                if (running.get()) {
+                    postStatus("UDP error: ${error.message ?: error.javaClass.simpleName}")
+                }
             } finally {
+                receiverSocket = null
                 socket?.close()
                 running.set(false)
             }
-        }, "MavlinkUdpReceiver").apply {
-            isDaemon = true
-            start()
-        }
+        }, "MavlinkUdpReceiver")
+
+        receiverThread?.isDaemon = true
+        receiverThread?.start()
     }
 
     private fun stopReceiver() {
         running.set(false)
+        receiverSocket?.close()
+        receiverSocket = null
         receiverThread?.interrupt()
         receiverThread = null
     }
 
     private fun postStatus(message: String) {
-        mainHandler.post {
-            statusView?.text = message
-            statusView?.setTextColor(
-                if (message.startsWith("Receiving")) 0xFF7CFCB2.toInt()
-                else 0xFFFFC857.toInt()
-            )
+        handler.post {
+            if (::statusView.isInitialized) {
+                statusView.text = message
+                statusView.setTextColor(
+                    if (message.startsWith("Receiving")) 0xFF7CFCB2.toInt()
+                    else 0xFFFFC857.toInt()
+                )
+            }
         }
     }
 
-    private fun postUiUpdate() {
-        val copy = synchronized(channels) { channels.copyOf() }
+    private fun postChannelUpdate() {
+        val snapshot = synchronized(channelValues) { channelValues.copyOf() }
         val count = packetCount
-        mainHandler.post {
-            statusView?.text = "Receiving MAVLink RC_CHANNELS"
-            statusView?.setTextColor(0xFF7CFCB2.toInt())
-            packetView?.text = "UDP port: $UDP_PORT\\nRC_CHANNELS packets: $count"
-            channelsView?.text = channelText(copy)
+        handler.post {
+            if (::statusView.isInitialized) {
+                statusView.text = "Receiving MAVLink RC_CHANNELS"
+                statusView.setTextColor(0xFF7CFCB2.toInt())
+                infoView.text = "UDP listen port: $UDP_PORT\nRC_CHANNELS packets: $count"
+                channelsView.text = formatChannels(snapshot)
+            }
         }
     }
 
-    private fun channelText(values: IntArray = channels): String {
-        val out = StringBuilder()
-        for (i in values.indices) {
-            out.append(String.format(Locale.US, "CH%02d   %4d µs", i + 1, values[i]))
-            if (i != values.lastIndex) out.append('\\n')
+    private fun formatChannels(values: IntArray): String {
+        val output = StringBuilder()
+        for (index in values.indices) {
+            output.append(
+                String.format(
+                    Locale.US,
+                    "CH%02d   %4d µs",
+                    index + 1,
+                    values[index]
+                )
+            )
+            if (index != values.lastIndex) {
+                output.append('\n')
+            }
         }
-        return out.toString()
+        return output.toString()
     }
 
     /**
-     * Finds MAVLink frames in one UDP datagram and returns the newest
-     * RC_CHANNELS payload (message ID 65), or null if none is present.
-     * Supports MAVLink 1 and MAVLink 2 framing.
+     * Locate MAVLink frames in a UDP datagram. This diagnostic decoder does not
+     * validate frame CRC; it identifies framing and extracts RC_CHANNELS payload.
      */
     private fun decodeRcChannels(data: ByteArray): IntArray? {
         var newest: IntArray? = null
-        var i = 0
-        while (i < data.size) {
-            val magic = data[i].toInt() and 0xFF
-            if (magic == MAVLINK1_MAGIC && i + 8 <= data.size) {
-                val payloadLength = data[i + 1].toInt() and 0xFF
+        var offset = 0
+
+        while (offset < data.size) {
+            val magic = data[offset].toInt() and 0xFF
+
+            if (magic == MAVLINK1_MAGIC) {
+                if (offset + 8 > data.size) break
+                val payloadLength = data[offset + 1].toInt() and 0xFF
                 val frameLength = 6 + payloadLength + 2
-                if (i + frameLength <= data.size) {
-                    val messageId = data[i + 5].toInt() and 0xFF
-                    if (messageId == RC_CHANNELS_ID && payloadLength >= RC_CHANNELS_MIN_LENGTH) {
-                        newest = parseRcPayload(data, i + 6, payloadLength)
-                    }
-                    i += frameLength
-                } else break
-            } else if (magic == MAVLINK2_MAGIC && i + 12 <= data.size) {
-                val payloadLength = data[i + 1].toInt() and 0xFF
-                val incompatFlags = data[i + 2].toInt() and 0xFF
-                val messageId = (data[i + 7].toInt() and 0xFF) or
-                    ((data[i + 8].toInt() and 0xFF) shl 8) or
-                    ((data[i + 9].toInt() and 0xFF) shl 16)
+                if (offset + frameLength > data.size) break
+
+                val messageId = data[offset + 5].toInt() and 0xFF
+                if (messageId == RC_CHANNELS_ID &&
+                    payloadLength >= RC_CHANNELS_MIN_LENGTH
+                ) {
+                    newest = parseRcPayload(data, offset + 6, payloadLength)
+                }
+                offset += frameLength
+            } else if (magic == MAVLINK2_MAGIC) {
+                if (offset + 12 > data.size) break
+                val payloadLength = data[offset + 1].toInt() and 0xFF
+                val incompatFlags = data[offset + 2].toInt() and 0xFF
+                val messageId =
+                    (data[offset + 7].toInt() and 0xFF) or
+                    ((data[offset + 8].toInt() and 0xFF) shl 8) or
+                    ((data[offset + 9].toInt() and 0xFF) shl 16)
                 val signatureLength = if ((incompatFlags and 0x01) != 0) 13 else 0
                 val frameLength = 10 + payloadLength + 2 + signatureLength
-                if (i + frameLength <= data.size) {
-                    if (messageId == RC_CHANNELS_ID && payloadLength >= RC_CHANNELS_MIN_LENGTH) {
-                        newest = parseRcPayload(data, i + 10, payloadLength)
-                    }
-                    i += frameLength
-                } else break
+                if (offset + frameLength > data.size) break
+
+                if (messageId == RC_CHANNELS_ID &&
+                    payloadLength >= RC_CHANNELS_MIN_LENGTH
+                ) {
+                    newest = parseRcPayload(data, offset + 10, payloadLength)
+                }
+                offset += frameLength
             } else {
-                i++
+                offset += 1
             }
         }
         return newest
     }
 
-    private fun parseRcPayload(data: ByteArray, payloadOffset: Int, payloadLength: Int): IntArray {
+    private fun parseRcPayload(
+        data: ByteArray,
+        payloadOffset: Int,
+        payloadLength: Int
+    ): IntArray {
         val result = IntArray(18)
-        val count = minOf(18, (payloadLength - 5) / 2)
-        val buffer = ByteBuffer.wrap(data, payloadOffset + 5, count * 2)
-            .order(ByteOrder.LITTLE_ENDIAN)
-        for (channel in 0 until count) {
-            result[channel] = buffer.short.toInt() and 0xFFFF
+        val availableChannels = minOf(18, (payloadLength - 5) / 2)
+        val byteBuffer = ByteBuffer.wrap(
+            data,
+            payloadOffset + 5,
+            availableChannels * 2
+        ).order(ByteOrder.LITTLE_ENDIAN)
+
+        for (channel in 0 until availableChannels) {
+            result[channel] = byteBuffer.short.toInt() and 0xFFFF
         }
         return result
     }
